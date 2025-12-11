@@ -79,3 +79,7 @@ android.*
 *.js
 !src/minshell.html
 !src/shell.html
+
+# Allow docs folder (for GitHub Pages / web builds)
+!docs/
+!docs/**
