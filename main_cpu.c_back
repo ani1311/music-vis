@@ -1,0 +1,245 @@
+#include "raylib.h"
+#include <math.h>
+#include <stdlib.h>
+
+#define MA_NO_DECODING
+#define MA_NO_ENCODING
+#define MINIAUDIO_IMPLEMENTATION
+#include "miniaudio.h"
+
+#include "meow_fft.h"
+
+#define SAMPLES 8192
+#define FFT_SIZE 8192
+#define SAMPLE_RATE 44100
+
+static float samples[SAMPLES] = {0};
+static volatile int idx = 0;
+static ma_device mic;
+static float spectrum[FFT_SIZE / 2] = {0};
+
+// Note names for display
+static const char* noteNames[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+
+// Convert frequency to musical note name and octave
+static void freqToNote(float freq, char* noteStr, int strSize) {
+    if (freq < 20.0f) {
+        snprintf(noteStr, strSize, "---");
+        return;
+    }
+    // A4 = 440Hz, C4 (middle C) = 261.63Hz
+    // semitones from A4 = 12 * log2(freq / 440)
+    float semitones = 12.0f * log2f(freq / 440.0f);
+    int noteIndex = ((int)roundf(semitones) % 12 + 12 + 9) % 12; // +9 to shift from A to C
+    int octave = 4 + (int)floorf((semitones + 9) / 12.0f);
+    snprintf(noteStr, strSize, "%s%d", noteNames[noteIndex], octave);
+}
+
+static void OnCapture(ma_device *dev, void *out, const void *in, ma_uint32 frames)
+{
+    (void)dev; (void)out;
+    float *input = (float *)in;
+    for (ma_uint32 i = 0; i < frames; i++)
+        samples[idx++ % SAMPLES] = input[i];
+}
+
+int main(void)
+{
+    InitWindow(900, 900, "Mic Spectrum Visualizer");
+    SetTargetFPS(60);
+
+    // Setup mic
+    ma_device_config cfg = ma_device_config_init(ma_device_type_capture);
+    cfg.capture.format = ma_format_f32;
+    cfg.capture.channels = 1;
+    cfg.sampleRate = SAMPLE_RATE;
+    cfg.dataCallback = OnCapture;
+    
+    ma_result result = ma_device_init(NULL, &cfg, &mic);
+    if (result != MA_SUCCESS) {
+        TraceLog(LOG_ERROR, "Failed to initialize capture device: %d", result);
+    }
+    
+    result = ma_device_start(&mic);
+    if (result != MA_SUCCESS) {
+        TraceLog(LOG_ERROR, "Failed to start capture device: %d", result);
+    }
+
+    // Setup FFT
+    size_t workset_bytes = meow_fft_generate_workset_real(FFT_SIZE, NULL);
+    struct Meow_FFT_Workset_Real *fft_workset = (struct Meow_FFT_Workset_Real *)malloc(workset_bytes);
+    meow_fft_generate_workset_real(FFT_SIZE, fft_workset);
+
+    float *fft_in = (float *)malloc(FFT_SIZE * sizeof(float));
+    Meow_FFT_Complex *fft_out = (Meow_FFT_Complex *)malloc(FFT_SIZE * sizeof(Meow_FFT_Complex));
+
+    while (!WindowShouldClose())
+    {
+        // Copy samples with Hann window
+        int start = (idx - FFT_SIZE + SAMPLES) % SAMPLES;
+        for (int i = 0; i < FFT_SIZE; i++) {
+            float window = 0.5f * (1.0f - cosf(2.0f * PI * i / (FFT_SIZE - 1)));
+            fft_in[i] = samples[(start + i) % SAMPLES] * window;
+        }
+
+        // Run FFT
+        meow_fft_real(fft_workset, fft_in, fft_out);
+
+        // Calculate magnitude spectrum with smoothing
+        // Apply noise gate - ignore values below threshold
+        const float noiseThreshold = 2.0f;  // Adjust this to filter more/less ambient noise
+        for (int i = 0; i < FFT_SIZE / 2; i++) {
+            float mag = sqrtf(fft_out[i].r * fft_out[i].r + fft_out[i].j * fft_out[i].j);
+            // Apply noise gate: if below threshold, treat as zero
+            if (mag < noiseThreshold) mag = 0.0f;
+            spectrum[i] = spectrum[i] * 0.7f + mag * 0.3f;
+            // Also decay towards zero faster when quiet
+            if (spectrum[i] < noiseThreshold * 0.5f) spectrum[i] *= 0.8f;
+        }
+
+        BeginDrawing();
+        ClearBackground(BLACK);
+
+        int w = GetScreenWidth(), h = GetScreenHeight();
+        
+        // Chart area with margins for axes
+        const int leftMargin = 50;
+        const int bottomMargin = 50;
+        const int topMargin = 40;
+        const int rightMargin = 200; // space for notes display
+        
+        int chartWidth = w - leftMargin - rightMargin;
+        int chartHeight = h - topMargin - bottomMargin;
+        int bars = 128;
+        int barWidth = chartWidth / bars;
+
+        // Frequency range for vocals: ~100Hz to ~600Hz
+        // Bin = frequency * FFT_SIZE / sampleRate
+        // At 44100Hz sample rate with FFT_SIZE=1024:
+        const float minFreq = 100.0f;
+        const float maxFreq = 600.0f;
+        const int minBin = (int)(minFreq * FFT_SIZE / SAMPLE_RATE);  // ~2
+        const int maxBin = (int)(maxFreq * FFT_SIZE / SAMPLE_RATE);  // ~14
+        const int binRange = maxBin - minBin;
+
+        // Find max for auto-scaling (only in our frequency range)
+        float maxVal = 0.0001f; // avoid division by zero
+        for (int i = minBin; i <= maxBin; i++) {
+            if (spectrum[i] > maxVal) maxVal = spectrum[i];
+        }
+        // Draw Y-axis (amplitude)
+        DrawLine(leftMargin, topMargin, leftMargin, h - bottomMargin, WHITE);
+        DrawText("Amp", 5, topMargin, 14, WHITE);
+        for (int i = 0; i <= 4; i++) {
+            int y = topMargin + (chartHeight * i / 4);
+            DrawLine(leftMargin - 5, y, leftMargin, y, WHITE);
+            DrawText(TextFormat("%d%%", 100 - i * 25), 10, y - 7, 12, GRAY);
+        }
+        
+        // Draw X-axis (frequency)
+        DrawLine(leftMargin, h - bottomMargin, leftMargin + chartWidth, h - bottomMargin, WHITE);
+        DrawText("Freq (Hz)", leftMargin + chartWidth / 2 - 30, h - 15, 14, WHITE);
+        
+        // X-axis frequency labels
+        const float freqMarkers[] = {100, 200, 300, 400, 500, 600};
+        for (int i = 0; i < 6; i++) {
+            float freq = freqMarkers[i];
+            // Calculate position using same log mapping as bars
+            float normPos = powf((freq - minFreq) / (maxFreq - minFreq), 1.0f/1.5f);
+            int x = leftMargin + (int)(normPos * chartWidth);
+            if (x >= leftMargin && x <= leftMargin + chartWidth) {
+                DrawLine(x, h - bottomMargin, x, h - bottomMargin + 5, WHITE);
+                DrawText(TextFormat("%.0f", freq), x - 10, h - bottomMargin + 8, 12, GRAY);
+            }
+        }
+
+        // Draw bars
+        for (int i = 0; i < bars; i++) {
+            // Logarithmic frequency mapping within our selected range
+            int bin = minBin + (int)(powf((float)(i + 1) / bars, 1.5f) * binRange);
+            if (bin > maxBin) bin = maxBin;
+            
+            // Auto-scale based on max value
+            float magnitude = spectrum[bin] / maxVal;
+            
+            int barHeight = (int)(magnitude * chartHeight);
+            Color color = ColorFromHSV(240.0f - magnitude * 240.0f, 0.8f, 0.9f);
+            DrawRectangle(leftMargin + i * barWidth + 1, h - bottomMargin - barHeight, barWidth - 2, barHeight, color);
+        }
+
+        DrawText("VOCAL/INSTRUMENT SPECTRUM", 10, 10, 20, WHITE);
+        
+        // Find top 3 frequency peaks for note detection
+        // Focus on vocal range: A3 (220Hz) to A5 (880Hz)
+        const int noteMinBin = (int)(220.0f * FFT_SIZE / SAMPLE_RATE);  // A3 ~220Hz
+        const int noteMaxBin = (int)(880.0f * FFT_SIZE / SAMPLE_RATE);  // A5 ~880Hz
+        
+        typedef struct { int bin; float mag; } Peak;
+        Peak top3[3] = {{0, 0}, {0, 0}, {0, 0}};
+        
+        // Find peaks (local maxima above noise threshold)
+        // Weight against lower frequencies to reduce bass dominance
+        const float peakThreshold = noiseThreshold * 2.0f;
+        for (int i = noteMinBin + 2; i < noteMaxBin - 2; i++) {
+            // Check if this is a local maximum (wider window for stability)
+            if (spectrum[i] > spectrum[i-1] && spectrum[i] > spectrum[i+1] &&
+                spectrum[i] > spectrum[i-2] && spectrum[i] > spectrum[i+2] &&
+                spectrum[i] > peakThreshold) {
+                
+                // Apply frequency weighting: boost higher frequencies to counteract natural bass dominance
+                float freq = (float)i * SAMPLE_RATE / FFT_SIZE;
+                float weight = logf(freq / 100.0f); // logarithmic weighting favors higher freqs
+                float weightedMag = spectrum[i] * weight;
+                
+                // Insert into top 3 if large enough
+                if (weightedMag > top3[2].mag) {
+                    top3[2].bin = i;
+                    top3[2].mag = weightedMag;
+                    // Bubble sort to keep sorted
+                    if (top3[2].mag > top3[1].mag) {
+                        Peak tmp = top3[1]; top3[1] = top3[2]; top3[2] = tmp;
+                    }
+                    if (top3[1].mag > top3[0].mag) {
+                        Peak tmp = top3[0]; top3[0] = top3[1]; top3[1] = tmp;
+                    }
+                }
+            }
+        }
+        
+        // Display top 3 notes
+        int notesX = w - rightMargin + 10;
+        DrawText("TOP NOTES:", notesX, 10, 20, WHITE);
+        for (int i = 0; i < 3; i++) {
+            char noteStr[8];
+            if (top3[i].mag > peakThreshold) {
+                float freq = (float)top3[i].bin * SAMPLE_RATE / FFT_SIZE;
+                freqToNote(freq, noteStr, sizeof(noteStr));
+                Color noteColor = ColorFromHSV(120.0f - i * 40.0f, 0.8f, 0.9f);
+                DrawText(TextFormat("%d. %s (%.0fHz)", i + 1, noteStr, freq), notesX, 35 + i * 25, 18, noteColor);
+            } else {
+                DrawText(TextFormat("%d. ---", i + 1), notesX, 35 + i * 25, 18, GRAY);
+            }
+        }
+        
+        // Debug: show max sample value and max spectrum value
+        float maxSample = 0.0f;
+        for (int i = 0; i < FFT_SIZE; i++) {
+            float absVal = fabsf(fft_in[i]);
+            if (absVal > maxSample) maxSample = absVal;
+        }
+        float maxSpectrum = 0.0f;
+        for (int i = 0; i < FFT_SIZE / 2; i++) {
+            if (spectrum[i] > maxSpectrum) maxSpectrum = spectrum[i];
+        }
+        DrawText(TextFormat("Max Input: %.6f  Max Spectrum: %.6f", maxSample, maxSpectrum), 10, 35, 16, YELLOW);
+        
+        EndDrawing();
+    }
+
+    free(fft_out);
+    free(fft_in);
+    free(fft_workset);
+    ma_device_uninit(&mic);
+    CloseWindow();
+    return 0;
+}
